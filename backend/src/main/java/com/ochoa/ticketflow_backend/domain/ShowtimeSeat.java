@@ -50,6 +50,27 @@ public class ShowtimeSeat {
         this.status = SeatStatus.AVAILABLE;
     }
 
+    public boolean isHoldExpired(Instant now) {
+        return this.status == SeatStatus.HELD
+            && this.holdExpiresAt != null
+            && !this.holdExpiresAt.isAfter(now);
+    }
+
+    public void hold(Instant expiresAt) {
+        this.status = SeatStatus.HELD;
+        this.holdExpiresAt = expiresAt;
+    }
+
+    public void confirmSale() {
+        this.status = SeatStatus.SOLD;
+        this.holdExpiresAt = null;
+    }
+
+    public void release() {
+        this.status = SeatStatus.AVAILABLE;
+        this.holdExpiresAt = null;
+    }
+
     public Long getId() { return id; }
     public Showtime getShowtime() { return showtime; }
     public Seat getSeat() { return seat; }
