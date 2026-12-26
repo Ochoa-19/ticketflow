@@ -37,6 +37,7 @@ public class ReservationService {
     private final ShowtimeSeatRepository showtimeSeatRepository;
     private final ReservationRepository reservationRepository;
     private final ReservationItemRepository reservationItemRepository;
+    private final SeatHoldRedisStore seatHoldStore;
     private final long holdMinutes;
 
     public ReservationService(
@@ -44,12 +45,14 @@ public class ReservationService {
         ShowtimeSeatRepository showtimeSeatRepository,
         ReservationRepository reservationRepository,
         ReservationItemRepository reservationItemRepository,
+        SeatHoldRedisStore seatHoldStore,
         @Value("${ticketflow.reservation.hold-minutes:10}") long holdMinutes
     ) {
         this.showtimeRepository = showtimeRepository;
         this.showtimeSeatRepository = showtimeSeatRepository;
         this.reservationRepository = reservationRepository;
         this.reservationItemRepository = reservationItemRepository;
+        this.seatHoldStore = seatHoldStore;
         this.holdMinutes = holdMinutes;
     }
 
@@ -166,6 +169,9 @@ public class ReservationService {
         // Cargar detalles de asiento en una sola consulta para evitar N+1
         showtimeSeatRepository.findByIdsWithSeat(sortedSeatIds);
 
+        // Registrar TTL de apartado e indice de expiracion en Redis tras confirmar en PostgreSQL
+        seatHoldStore.registerHoldAfterCommit(reservation.getId(), sortedSeatIds, now, expiresAt);
+
         return new ReservationCreationResult(toResponse(reservation, items), false);
     }
 
@@ -212,6 +218,7 @@ public class ReservationService {
             item.getShowtimeSeat().confirmSale();
         }
         reservation.confirm(now);
+        seatHoldStore.releaseHoldAfterCommit(reservation.getId(), sortedSeatIds);
 
         return toResponse(reservation, items);
     }
@@ -247,8 +254,59 @@ public class ReservationService {
             }
         }
         reservation.cancel(now);
+        seatHoldStore.releaseHoldAfterCommit(reservation.getId(), sortedSeatIds);
 
         return toResponse(reservation, items);
+    }
+
+    @Transactional
+    public boolean expireReservation(Long reservationId) {
+        if (!reservationRepository.existsById(reservationId)) {
+            seatHoldStore.removeFromExpiringIndex(reservationId);
+            return false;
+        }
+
+        List<ReservationItem> snapshotItems = reservationItemRepository.findByReservationIdWithSeat(reservationId);
+        List<Long> sortedSeatIds = snapshotItems.stream()
+            .map(item -> item.getShowtimeSeat().getId())
+            .sorted()
+            .toList();
+
+        // Orden global de bloqueo: showtime_seats ascendente -> reservation
+        if (!sortedSeatIds.isEmpty()) {
+            showtimeSeatRepository.findByIdsForUpdate(sortedSeatIds);
+        }
+
+        Optional<Reservation> maybeReservation = reservationRepository.findByIdForUpdate(reservationId);
+        if (maybeReservation.isEmpty()) {
+            seatHoldStore.removeFromExpiringIndex(reservationId);
+            return false;
+        }
+
+        Reservation reservation = maybeReservation.get();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+        if (reservation.getStatus() != ReservationStatus.PENDING) {
+            seatHoldStore.releaseHoldAfterCommit(reservation.getId(), sortedSeatIds);
+            return false;
+        }
+        if (reservation.getExpiresAt().isAfter(now)) {
+            return false;
+        }
+
+        List<ReservationItem> items = reservationItemRepository.findByReservationIdWithSeat(reservationId);
+        for (ReservationItem item : items) {
+            if (item.isActive()) {
+                item.deactivate();
+                ShowtimeSeat seat = item.getShowtimeSeat();
+                if (seat.getStatus() == SeatStatus.HELD) {
+                    seat.release();
+                }
+            }
+        }
+        reservation.expire(now);
+        seatHoldStore.releaseHoldAfterCommit(reservation.getId(), sortedSeatIds);
+        return true;
     }
 
     private List<ReservationItem> loadSnapshotOrThrow(Long reservationId) {

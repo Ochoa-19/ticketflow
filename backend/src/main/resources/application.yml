@@ -31,6 +31,10 @@ management:
 ticketflow:
   reservation:
     hold-minutes: 10
+    expiration-job:
+      enabled: true
+      fixed-delay-ms: 15000
+      batch-size: 100
   cache:
     enabled: true
     events-ttl-seconds: 60
