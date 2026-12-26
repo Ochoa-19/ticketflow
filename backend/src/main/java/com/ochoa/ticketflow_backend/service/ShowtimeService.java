@@ -17,34 +17,45 @@ import com.ochoa.ticketflow_backend.repository.SeatRepository;
 import com.ochoa.ticketflow_backend.repository.ShowtimeRepository;
 import com.ochoa.ticketflow_backend.repository.ShowtimeSeatRepository;
 import com.ochoa.ticketflow_backend.repository.VenueRepository;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.core.type.TypeReference;
 
 @Service
 public class ShowtimeService {
+
+    private static final TypeReference<List<ShowtimeResponse>> SHOWTIME_LIST_TYPE = new TypeReference<>() {};
 
     private final EventRepository eventRepository;
     private final VenueRepository venueRepository;
     private final SeatRepository seatRepository;
     private final ShowtimeRepository showtimeRepository;
     private final ShowtimeSeatRepository showtimeSeatRepository;
+    private final CatalogCacheService cacheService;
+    private final Duration showtimesTtl;
 
     public ShowtimeService(
         EventRepository eventRepository,
         VenueRepository venueRepository,
         SeatRepository seatRepository,
         ShowtimeRepository showtimeRepository,
-        ShowtimeSeatRepository showtimeSeatRepository
+        ShowtimeSeatRepository showtimeSeatRepository,
+        CatalogCacheService cacheService,
+        @Value("${ticketflow.cache.showtimes-ttl-seconds:30}") long showtimesTtlSeconds
     ) {
         this.eventRepository = eventRepository;
         this.venueRepository = venueRepository;
         this.seatRepository = seatRepository;
         this.showtimeRepository = showtimeRepository;
         this.showtimeSeatRepository = showtimeSeatRepository;
+        this.cacheService = cacheService;
+        this.showtimesTtl = Duration.ofSeconds(showtimesTtlSeconds);
     }
 
     @Transactional
@@ -83,30 +94,43 @@ public class ShowtimeService {
         }
         showtimeSeatRepository.saveAll(showtimeSeats);
 
+        cacheService.evictAfterCommit(List.of(keyByEvent(eventId)));
         return toResponse(showtime, showtimeSeats.size());
     }
 
     @Transactional(readOnly = true)
     public List<ShowtimeResponse> listShowtimesByEvent(Long eventId) {
-        if (!eventRepository.existsById(eventId)) {
-            throw new ResourceNotFoundException("Evento no encontrado: " + eventId);
-        }
+        String cacheKey = keyByEvent(eventId);
+        return cacheService.get(cacheKey, SHOWTIME_LIST_TYPE)
+            .orElseGet(() -> {
+                if (!eventRepository.existsById(eventId)) {
+                    throw new ResourceNotFoundException("Evento no encontrado: " + eventId);
+                }
 
-        Map<Long, Long> seatCounts = new HashMap<>();
-        for (Object[] row : showtimeSeatRepository.countSeatsByShowtimeForEvent(eventId)) {
-            seatCounts.put((Long) row[0], (Long) row[1]);
-        }
+                Map<Long, Long> seatCounts = new HashMap<>();
+                for (Object[] row : showtimeSeatRepository.countSeatsByShowtimeForEvent(eventId)) {
+                    seatCounts.put((Long) row[0], (Long) row[1]);
+                }
 
-        return showtimeRepository.findByEventIdWithDetails(eventId).stream()
-            .map(st -> toResponse(st, seatCounts.getOrDefault(st.getId(), 0L)))
-            .toList();
+                List<ShowtimeResponse> response = showtimeRepository.findByEventIdWithDetails(eventId).stream()
+                    .map(st -> toResponse(st, seatCounts.getOrDefault(st.getId(), 0L)))
+                    .toList();
+                cacheService.put(cacheKey, response, showtimesTtl);
+                return response;
+            });
     }
 
     @Transactional(readOnly = true)
     public ShowtimeResponse getShowtime(Long showtimeId) {
-        Showtime showtime = showtimeRepository.findByIdWithDetails(showtimeId)
-            .orElseThrow(() -> new ResourceNotFoundException("Funcion no encontrada: " + showtimeId));
-        return toResponse(showtime, showtimeSeatRepository.countByShowtimeId(showtimeId));
+        String cacheKey = keyById(showtimeId);
+        return cacheService.get(cacheKey, ShowtimeResponse.class)
+            .orElseGet(() -> {
+                Showtime showtime = showtimeRepository.findByIdWithDetails(showtimeId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Funcion no encontrada: " + showtimeId));
+                ShowtimeResponse response = toResponse(showtime, showtimeSeatRepository.countByShowtimeId(showtimeId));
+                cacheService.put(cacheKey, response, showtimesTtl);
+                return response;
+            });
     }
 
     @Transactional
@@ -114,7 +138,13 @@ public class ShowtimeService {
         Showtime showtime = showtimeRepository.findByIdWithDetails(showtimeId)
             .orElseThrow(() -> new ResourceNotFoundException("Funcion no encontrada: " + showtimeId));
         showtime.setStatus(status);
-        return toResponse(showtime, showtimeSeatRepository.countByShowtimeId(showtimeId));
+        ShowtimeResponse response = toResponse(showtime, showtimeSeatRepository.countByShowtimeId(showtimeId));
+
+        cacheService.evictAfterCommit(List.of(
+            keyById(showtimeId),
+            keyByEvent(showtime.getEvent().getId())
+        ));
+        return response;
     }
 
     @Transactional(readOnly = true)
@@ -159,6 +189,14 @@ public class ShowtimeService {
             normalized.put(section, price);
         }
         return normalized;
+    }
+
+    private String keyByEvent(Long eventId) {
+        return "ticketflow:showtimes:event:" + eventId;
+    }
+
+    private String keyById(Long showtimeId) {
+        return "ticketflow:showtimes:id:" + showtimeId;
     }
 
     private ShowtimeResponse toResponse(Showtime showtime, long totalSeats) {
