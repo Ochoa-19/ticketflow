@@ -5,6 +5,11 @@ spring:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:ticketflow}
     username: ${DB_USER:ticketflow}
     password: ${DB_PASSWORD}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
   jpa:
     open-in-view: false
     hibernate:
@@ -22,3 +27,11 @@ management:
     web:
       exposure:
         include: health,info
+
+ticketflow:
+  reservation:
+    hold-minutes: 10
+  cache:
+    enabled: true
+    events-ttl-seconds: 60
+    showtimes-ttl-seconds: 30
