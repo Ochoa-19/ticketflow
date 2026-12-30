@@ -92,6 +92,11 @@ public class Reservation {
         this.updatedAt = now;
     }
 
+    public void expire(Instant now) {
+        this.status = ReservationStatus.EXPIRED;
+        this.updatedAt = now;
+    }
+
     public Long getId() { return id; }
     public Showtime getShowtime() { return showtime; }
     public String getCustomerEmail() { return customerEmail; }
